@@ -25,6 +25,13 @@ llm = init_chat_model(
     model_provider="openrouter",
 )
 
+embeddings = OpenAIEmbeddings(
+    model="openai/text-embedding-3-small",
+    api_key=os.getenv("OPENROUTER_API_KEY"),
+    base_url="https://openrouter.ai/api/v1",
+    check_embedding_ctx_length=False,
+)
+
 
 # ============ دالة قراءة الملفات وتقطيعها (Chunking + Overlap) ============
 
@@ -137,17 +144,13 @@ for idx, chunk in enumerate(all_chunks):
 
 # ============ إعداد Embeddings والـ Vector Store ============
 
-embeddings = OpenAIEmbeddings(
-    model="openai/text-embedding-3-small",
-    api_key=os.getenv("OPENROUTER_API_KEY"),
-    base_url="https://openrouter.ai/api/v1",
-    check_embedding_ctx_length=False,
-)
-
 vector_store = InMemoryVectorStore(embedding=embeddings)
 vector_store.add_documents(all_chunks)
 
-SIMILARITY_THRESHOLD = 0.25
+SIMILARITY_THRESHOLD = 0.25 # الحد الأدنى للتشابه الأولي (25%)
+RERANK_THRESHOLD = 0.5      # الحد الأدنى للتقييم الدقيق (50%)
+VECTOR_CANDIDATE_K = 8      # عدد القطع التي نجلبها في البحث الأولي
+RERANK_TOP_K = 4            # أقصى عدد قطع نرسلها للنموذج ليجيب منها
 
 
 # ============ تعريف الحالة والمصنف ============
@@ -157,6 +160,20 @@ class IntentClassifier(BaseModel):
         ...,
         description="Classify whether the user wants to just chat, ask for knowledge, or change code in the project.",
     )
+
+
+class RerankScore(BaseModel):
+    chunk_id: int = Field(..., description="Chunk ID from the candidate list.")
+    relevance_score: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        description="Relevance of the chunk to the user query, from 0 (irrelevant) to 1 (highly relevant).",
+    )
+
+
+class RerankResult(BaseModel):
+    scores: list[RerankScore]
 
 
 class State(TypedDict):
@@ -209,27 +226,114 @@ def prompt_llm_chat(state: State):
         raise
 
 
+def rerank_candidates(
+    query: str,
+    candidates: list[tuple[Document, float]],
+) -> list[tuple[Document, float, float]] | None:
+    """Score vector candidates with an LLM reranker.
+
+    Returns tuples of (document, vector_similarity, rerank_score) sorted by
+    rerank score, or None if reranking fails so the caller can fall back to
+    vector similarity.
+    """
+    if not candidates:
+        return []
+
+    candidate_text = "\n\n".join(
+        f"Chunk ID: {doc.metadata.get('chunk_id')}\n"
+        f"Source: {doc.metadata.get('source', 'unknown')}\n"
+        f"Content: {doc.page_content}"
+        for doc, _ in candidates
+    )
+
+    rerank_prompt = (
+        "You are a reranking model for a RAG system. Score how well each "
+        "candidate chunk answers or supports the user's query.\n"
+        "Use the full 0.0-1.0 range: 1.0 means directly answers the query, "
+        "0.5 means partially relevant, and 0.0 means unrelated.\n"
+        "Score every candidate chunk exactly once using its Chunk ID.\n\n"
+        f"User query:\n{query}\n\n"
+        f"Candidate chunks:\n{candidate_text}"
+    )
+
+    try:
+        structured_llm = llm.with_structured_output(RerankResult)
+        result = structured_llm.invoke([
+            {
+                "role": "system",
+                "content": "Return relevance scores for all candidate chunks. Do not omit any chunk.",
+            },
+            {"role": "user", "content": rerank_prompt},
+        ])
+    except Exception as e:
+        print(f"[RERANK] Failed, falling back to vector similarity: {e!r}", flush=True)
+        return None
+
+    score_map = {
+        item.chunk_id: max(0.0, min(1.0, item.relevance_score))
+        for item in result.scores
+    }
+    if not any(doc.metadata.get("chunk_id") in score_map for doc, _ in candidates):
+        print("[RERANK] No usable scores returned, falling back to vector similarity.", flush=True)
+        return None
+
+    reranked = [
+        (doc, similarity, score_map.get(doc.metadata.get("chunk_id"), 0.0))
+        for doc, similarity in candidates
+    ]
+    reranked.sort(key=lambda item: (item[2], item[1]), reverse=True)
+    return reranked
+
+
 def prompt_llm_rag(state: State):
     print("[3] RAG Agent started")
     query = state["messages"][-1].content
 
-    results_with_scores = vector_store.similarity_search_with_score(query, k=4)
-    sorted_results = sorted(results_with_scores, key=lambda x: x[1], reverse=True)
+    results_with_scores = vector_store.similarity_search_with_score(
+        query, k=VECTOR_CANDIDATE_K
+    )
+    candidates = sorted(results_with_scores, key=lambda x: x[1], reverse=True)
 
-    print("\n--- [RAG Semantic Similarity Comparison] ---")
-    matched_docs = []
-    for rank, (doc, score) in enumerate(sorted_results, start=1):
-        status = "✅ MATCH" if score >= SIMILARITY_THRESHOLD else "❌ BELOW THRESHOLD"
+    print("\n--- [RAG Vector Retrieval Candidates] ---")
+    for rank, (doc, score) in enumerate(candidates, start=1):
         source = doc.metadata.get("source", "unknown")
         start_idx = doc.metadata.get("start_index", 0)
         print(
             f"Rank #{rank} | Chunk ID: {doc.metadata.get('chunk_id')} | "
-            f"Source: {source} (start={start_idx}) | Score: {score:.4f} | {status}\n"
+            f"Source: {source} (start={start_idx}) | Cosine Similarity: {score:.4f}\n"
             f"  -> Content: {doc.page_content}"
         )
-        if score >= SIMILARITY_THRESHOLD:
-            matched_docs.append((doc, score))
     print("--------------------------------------------\n")
+
+    reranked = rerank_candidates(query, candidates)
+
+    if reranked is None:
+        matched_docs = [
+            (doc, similarity, similarity)
+            for doc, similarity in candidates
+            if similarity >= SIMILARITY_THRESHOLD
+        ][:RERANK_TOP_K]
+        print(
+            f"--- [RAG Fallback Ranking: similarity >= {SIMILARITY_THRESHOLD}] "
+            f"Selected {len(matched_docs)} chunk(s) ---\n"
+        )
+    else:
+        print("--- [RAG Rerank Results] ---")
+        matched_docs = []
+        for rank, (doc, similarity, rerank_score) in enumerate(reranked, start=1):
+            is_match = rerank_score >= RERANK_THRESHOLD
+            status = "✅ MATCH" if is_match else "❌ BELOW THRESHOLD"
+            source = doc.metadata.get("source", "unknown")
+            start_idx = doc.metadata.get("start_index", 0)
+            print(
+                f"Rank #{rank} | Chunk ID: {doc.metadata.get('chunk_id')} | "
+                f"Source: {source} (start={start_idx}) | Cosine: {similarity:.4f} | "
+                f"Rerank: {rerank_score:.4f} | {status}\n"
+                f"  -> Content: {doc.page_content}"
+            )
+            if is_match and len(matched_docs) < RERANK_TOP_K:
+                matched_docs.append((doc, similarity, rerank_score))
+        print("--------------------------------------------\n")
 
     if not matched_docs:
         return {
@@ -242,8 +346,9 @@ def prompt_llm_rag(state: State):
         }
 
     context = "\n\n".join(
-        f"[Source: {doc.metadata.get('source')} | Similarity: {score:.2f}]\n{doc.page_content}"
-        for doc, score in matched_docs
+        f"[Source: {doc.metadata.get('source')} | Similarity: {similarity:.2f} | "
+        f"Relevance: {rerank_score:.2f}]\n{doc.page_content}"
+        for doc, similarity, rerank_score in matched_docs
     )
 
     system_prompt = (
